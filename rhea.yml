@@ -3,9 +3,9 @@
 # - root_password
 # - search_list
 # - hostname
-# - primary_cidr (subnet CIDR used to identify the primary NIC)
+# - primary_cidr (primary subnet CIDR)
 # - ais_gateway (empty string when AIS is not enabled)
-# - ais_cidr (subnet CIDR used to identify the AIS NIC)
+# - ais_cidr (AIS subnet CIDR)
 # - ais_routes (list of CIDRs; empty list for none)
 
 # Enable SSH password authentication.
@@ -22,8 +22,7 @@ runcmd:
       printf '%s %s\n' "$(date +%T)" "$1" >> /var/log/cloud-init-runcmd.log
     }
 
-    # Device names are assigned by the guest OS. Select by the known subnet,
-    # then modify the active NetworkManager profile rather than an ifcfg name.
+    # Match the configured primary subnet to the guest's actual device name.
     PRIMARY_CIDR="${primary_cidr}"
     PRIMARY_DEVICES=$(ip -4 -o addr show scope global to "$PRIMARY_CIDR" |
       awk '{print $2}' | sort -u)
@@ -35,6 +34,20 @@ runcmd:
     fi
     PRIMARY_DEV=$PRIMARY_DEVICES
 
+    cd /etc/sysconfig/network-scripts
+
+    if [ -f ifcfg-net0 ]; then
+      log "ifcfg-net0 already exists; skipping network configuration"
+      exit 0
+    fi
+
+    PRIMARY_IFCFG="ifcfg-$PRIMARY_DEV"
+    if [ ! -f "$PRIMARY_IFCFG" ]; then
+      log "Missing $PRIMARY_IFCFG; stopping"
+      exit 1
+    fi
+
+    # Read the primary IPv4 address from the subnet-matched device.
     CIDRS=$(ip -4 -o addr show dev "$PRIMARY_DEV" scope global to "$PRIMARY_CIDR" |
       awk '{print $4}')
 
@@ -42,7 +55,7 @@ runcmd:
       awk 'NF {n++} END {print n+0}')
 
     if [ "$COUNT" -ne 1 ]; then
-      log "Expected exactly one primary IPv4 address on $PRIMARY_DEV in $PRIMARY_CIDR; stopping"
+      log "Expected exactly one primary IPv4 address on $PRIMARY_DEV; stopping"
       exit 1
     fi
 
@@ -51,66 +64,63 @@ runcmd:
 
     GW=$(ip -4 route show default dev "$PRIMARY_DEV" |
       awk '{for (i=1; i<NF; i++) if ($i=="via") {print $(i+1); exit}}')
-    PRIMARY_MAC=$(cat "/sys/class/net/$PRIMARY_DEV/address")
-    ACTIVE_DNS=$(nmcli -g IP4.DNS device show "$PRIMARY_DEV" | paste -sd, -)
 
-    PRIMARY_UUID=$(nmcli -g GENERAL.CON-UUID device show "$PRIMARY_DEV" 2>/dev/null || true)
-    if [ -z "$PRIMARY_UUID" ] || [ "$PRIMARY_UUID" = "--" ]; then
-      log "No active NetworkManager connection on $PRIMARY_DEV; stopping"
-      exit 1
-    fi
+    MAC=$(cat "/sys/class/net/$PRIMARY_DEV/address")
 
-    log "Primary device=$PRIMARY_DEV profile=$PRIMARY_UUID IP=$IP/$PREFIX GW=$GW MAC=$PRIMARY_MAC"
+    log "DEVICE=$PRIMARY_DEV IP=$IP PREFIX=$PREFIX GW=$GW MAC=$MAC"
 
-    # Record the original profile settings and back up hosts before changing them.
-    BACKUP_DIR=$(mktemp -d /root/network-backup.XXXXXX)
-    nmcli -f all connection show uuid "$PRIMARY_UUID" > "$BACKUP_DIR/primary-profile.txt"
-    cp -p /etc/hosts "$BACKUP_DIR/hosts"
+    mv "$PRIMARY_IFCFG" ifcfg-net0
 
-    # Keep the discovered IP and default gateway while retaining the profile's
-    # existing DNS servers, UUID and unrelated settings.
-    nmcli connection modify uuid "$PRIMARY_UUID" \
-      connection.id net0 \
-      connection.interface-name "" \
-      802-3-ethernet.mac-address "$PRIMARY_MAC" \
-      connection.autoconnect yes \
-      ipv4.method manual \
-      ipv4.addresses "$CIDRS" \
-      ipv4.gateway "$GW" \
-      ipv4.never-default no \
-      ipv4.may-fail yes \
-      ipv6.method auto \
-      ipv6.never-default no \
-      ipv6.may-fail yes \
-      ipv4.dns-options "timeout:2,attempts:1,rotate"
+    # Remove settings being replaced.
+    # Existing DNS settings, UUID and unrelated options are preserved.
+    sed -i -E '/^(IPADDR[0-9]*|PREFIX[0-9]*|NETMASK[0-9]*|GATEWAY[0-9]*|BOOTPROTO|DEVICE|HWADDR|NAME|ONBOOT|PROXY_METHOD|BROWSER_ONLY|DEFROUTE|IPV4_FAILURE_FATAL|IPV6_AUTOCONF|IPV6_DEFROUTE|IPV6_FAILURE_FATAL|RES_OPTIONS)=/d' ifcfg-net0
 
-    # The previous DHCP lease may have supplied DNS without storing it in the
-    # profile. Retain those active servers after switching IPv4 to manual.
-    if [ -n "$ACTIVE_DNS" ]; then
-      nmcli connection modify uuid "$PRIMARY_UUID" ipv4.dns "$ACTIVE_DNS"
-    fi
+    {
+      printf 'DEVICE=%s\n' "$PRIMARY_DEV"
+      printf 'HWADDR=%s\n' "$MAC"
+      printf 'NAME=net0\n'
+      printf 'ONBOOT=yes\n'
+      printf 'BOOTPROTO=none\n'
+      printf 'IPADDR=%s\n' "$IP"
+      printf 'PREFIX=%s\n' "$PREFIX"
+
+      if [ -n "$GW" ]; then
+        printf 'GATEWAY=%s\n' "$GW"
+      fi
+
+      printf 'PROXY_METHOD=none\n'
+      printf 'BROWSER_ONLY=no\n'
+      printf 'DEFROUTE=yes\n'
+      printf 'IPV4_FAILURE_FATAL=no\n'
+      printf 'IPV6_AUTOCONF=yes\n'
+      printf 'IPV6_DEFROUTE=yes\n'
+      printf 'IPV6_FAILURE_FATAL=no\n'
+      printf 'RES_OPTIONS="timeout:2 attempts:1 rotate"\n'
+    } >> ifcfg-net0
 
     # Set the DNS search list if provided.
     searchlist="${search_list}"
 
     if [ -n "$searchlist" ]; then
-      log "Updating DNS search list: $searchlist"
-      nmcli connection modify uuid "$PRIMARY_UUID" ipv4.dns-search "$searchlist"
+      log "Updating DOMAIN: $searchlist"
+      sed -i '/^DOMAIN=/d' ifcfg-net0
+      printf 'DOMAIN="%s"\n' "$searchlist" >> ifcfg-net0
     fi
 
-    # Configure persistent AIS routes on the profile of the subnet-matched NIC.
+    # Find the AIS interface by its subnet; guest device names may vary.
     AIS_GATEWAY="${ais_gateway}"
     AIS_CIDR="${ais_cidr}"
 
     if [ -z "$AIS_GATEWAY" ]; then
       log "AIS not enabled; single interface, no AIS routes to configure"
     else
-      # Allow the guest time to obtain an IPv4 address on the AIS NIC.
       AIS_DEVICES=""
       for ATTEMPT in $(seq 1 24); do
         AIS_DEVICES=$(ip -4 -o addr show scope global to "$AIS_CIDR" |
           awk '{print $2}' | sort -u)
-        [ -n "$AIS_DEVICES" ] && break
+        if [ -n "$AIS_DEVICES" ]; then
+          break
+        fi
         sleep 5
       done
       AIS_COUNT=$(printf '%s\n' "$AIS_DEVICES" |
@@ -123,11 +133,8 @@ runcmd:
         if [ -z "$AIS_UUID" ] || [ "$AIS_UUID" = "--" ]; then
           log "WARNING: no active NetworkManager connection on $AIS_DEV; no AIS routes configured"
         else
-          AIS_MAC=$(cat "/sys/class/net/$AIS_DEV/address")
-          log "AIS device=$AIS_DEV profile=$AIS_UUID gateway=$AIS_GATEWAY MAC=$AIS_MAC"
+          # Keep the IPv4 default route on the primary interface.
           nmcli connection modify uuid "$AIS_UUID" \
-            connection.interface-name "" \
-            802-3-ethernet.mac-address "$AIS_MAC" \
             connection.autoconnect yes \
             ipv4.never-default yes
 
@@ -137,6 +144,8 @@ runcmd:
           nmcli connection modify uuid "$AIS_UUID" +ipv4.routes "${dest} $AIS_GATEWAY"
           log "AIS route added: ${dest} via $AIS_GATEWAY"
           %{ endfor }
+          # Explicitly activate the saved profile.
+          # If activation fails, log it and continue provisioning.
           if nmcli connection up uuid "$AIS_UUID" ifname "$AIS_DEV"; then
             log "AIS routes activated on $AIS_DEV"
           else
@@ -147,6 +156,8 @@ runcmd:
     fi
 
     # Update the hostname entry while preserving other hosts.
+    HOSTS_TMP=$(mktemp)
+
     awk -v short="${hostname}" -v fqdn="${hostname}.fr.net.intra" '
       /^[[:space:]]*#/ {print; next}
       {
@@ -157,15 +168,16 @@ runcmd:
         }
         if (!drop) print
       }
-    ' /etc/hosts > "$BACKUP_DIR/hosts.updated"
+    ' /etc/hosts > "$HOSTS_TMP"
 
     printf '%s %s %s\n' \
       "$IP" \
       "${hostname}.fr.net.intra" \
-      "${hostname}" >> "$BACKUP_DIR/hosts.updated"
+      "${hostname}" >> "$HOSTS_TMP"
 
-    cat "$BACKUP_DIR/hosts.updated" > /etc/hosts
+    cat "$HOSTS_TMP" > /etc/hosts
+    rm -f "$HOSTS_TMP"
 
     # Restart NetworkManager after updating the configuration.
-    log "Restarting NetworkManager; backups: $BACKUP_DIR"
+    log "Restarting NetworkManager"
     systemctl restart NetworkManager
